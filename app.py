@@ -826,6 +826,21 @@ def apply_chart_style(fig, title="", y_title="", height=370, show_legend=True, y
     return fig
 
 
+def get_indicator_years(df, indicator_code):
+    """指定指標コードに実際に存在する年リスト（降順・int）を返す"""
+    if df.empty:
+        return []
+    sub = df[df["indicator_code"] == indicator_code]
+    if sub.empty:
+        return []
+    return sorted(sub["year"].dropna().astype(int).unique(), reverse=True)
+
+
+def table_height_for_rows(n_rows, min_h=160, max_h=480):
+    """全行が見切れないDataFrame高さ"""
+    return min(max_h, max(min_h, int(n_rows) * 35 + 42))
+
+
 def filter_df(df, codes, indicator_code, year_min, year_max):
     if df.empty:
         return pd.DataFrame()
@@ -1150,14 +1165,16 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
 
 with tab1:
     if not df_housing.empty:
-        starts_years = sorted(df_housing["year"].dropna().astype(int).unique(), reverse=True)
+        starts_years = get_indicator_years(df_housing, "H1800")
+        if not starts_years:
+            starts_years = sorted(df_housing["year"].dropna().astype(int).unique(), reverse=True)
         max_year = starts_years[0] if starts_years else 2024
         prev_year = starts_years[1] if len(starts_years) > 1 else max_year - 1
 
         p_col1, p_col2, p_col3 = st.columns([2.4, 1.5, 2.1])
         with p_col1:
             period_mode = st.radio(
-                "集計基準年",
+                "着工データの基準年",
                 [f"最新年（{max_year}年）", f"前年（{prev_year}年）", "任意指定"],
                 horizontal=True,
                 key="summary_period_mode",
@@ -1171,13 +1188,16 @@ with tab1:
                 target_year = st.selectbox("基準年を選択", starts_years, index=0, key="custom_target_year")
         with p_col3:
             st.markdown(
-                f'<div style="padding-top: 26px; font-size: 0.8rem; color: #64748B;">前年比（{target_year - 1}年比較）で商圏合計を集計</div>',
+                f'<div style="padding-top: 26px; font-size: 0.8rem; color: #64748B;">着工は{target_year - 1}年比、人口は直近国勢調査年を参照</div>',
                 unsafe_allow_html=True,
             )
 
-        pop_years = sorted(df_pop["year"].dropna().astype(int).unique(), reverse=True) if not df_pop.empty else [2020]
+        # 総人口（A1101）に実在する年のみから基準年・前回年を決定
+        pop_years = get_indicator_years(df_pop, "A1101")
         matched_pop_years = [y for y in pop_years if y <= target_year]
-        target_pop_year = matched_pop_years[0] if matched_pop_years else pop_years[0]
+        target_pop_year = matched_pop_years[0] if matched_pop_years else (pop_years[0] if pop_years else 2020)
+        prev_pop_candidates = [y for y in pop_years if y < target_pop_year]
+        prior_pop_year = prev_pop_candidates[0] if prev_pop_candidates else None
 
         target_starts = df_housing[
             (df_housing["city_code"].isin(selected_codes))
@@ -1192,6 +1212,11 @@ with tab1:
             & (df_pop["indicator_code"] == "A1101")
             & (df_pop["year"].astype(int) == target_pop_year)
         ].copy() if not df_pop.empty else pd.DataFrame()
+        prior_pop = df_pop[
+            (df_pop["city_code"].isin(selected_codes))
+            & (df_pop["indicator_code"] == "A1101")
+            & (df_pop["year"].astype(int) == prior_pop_year)
+        ].copy() if (not df_pop.empty and prior_pop_year is not None) else pd.DataFrame()
 
         def get_sum(df, ind_code):
             if df.empty:
@@ -1199,112 +1224,190 @@ with tab1:
             sub = df[df["indicator_code"] == ind_code]
             return sub["value"].sum() if not sub.empty else 0
 
-        def delta_meta(curr, prior, unit="戸"):
+        def delta_meta(curr, prior, unit="戸", note="前年比"):
             if prior <= 0:
                 return None, "neu", ""
             diff = curr - prior
             pct = (diff / prior) * 100
             kind = "pos" if diff > 0 else ("neg" if diff < 0 else "neu")
-            return f"{diff:+,.0f} {unit} ({pct:+.1f}%)", kind, "前年比"
+            return f"{diff:+,.0f} {unit} ({pct:+.1f}%)", kind, note
 
         tot_pop = target_pop["value"].sum() if not target_pop.empty else 0
+        prior_tot_pop = prior_pop["value"].sum() if not prior_pop.empty else 0
+        d_pop, k_pop, f_pop = delta_meta(
+            tot_pop, prior_tot_pop, unit="人", note=f"{prior_pop_year}年比" if prior_pop_year else ""
+        )
+
         tot_starts = get_sum(target_starts, "H1800")
+        tot_mochiya = get_sum(target_starts, "H1801")
         tot_kashiya = get_sum(target_starts, "H1802")
         tot_bunjou = get_sum(target_starts, "H1803")
 
         d_tot, k_tot, f_tot = delta_meta(tot_starts, get_sum(prior_starts, "H1800"))
-        d_kas, k_kas, f_kas = delta_meta(tot_kashiya, get_sum(prior_starts, "H1802"))
-        d_bun, k_bun, f_bun = delta_meta(tot_bunjou, get_sum(prior_starts, "H1803"))
+        d_moc, k_moc, _ = delta_meta(tot_mochiya, get_sum(prior_starts, "H1801"))
+        d_kas, k_kas, _ = delta_meta(tot_kashiya, get_sum(prior_starts, "H1802"))
+        d_bun, k_bun, _ = delta_meta(tot_bunjou, get_sum(prior_starts, "H1803"))
 
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4, k5 = st.columns(5)
         with k1:
-            render_kpi_card("総人口（選択市合計）", f"{tot_pop:,.0f}", "人", footnote=f"国勢調査 {target_pop_year}年")
+            render_kpi_card(
+                f"総人口（{target_pop_year}年）", f"{tot_pop:,.0f}", "人",
+                d_pop, k_pop, f_pop or "国勢調査（5年周期）",
+            )
         with k2:
-            render_kpi_card(f"年間着工戸数（{target_year}年）", f"{tot_starts:,.0f}", "戸", d_tot, k_tot, f_tot)
+            render_kpi_card(f"年間着工計（{target_year}年）", f"{tot_starts:,.0f}", "戸", d_tot, k_tot, f_tot)
         with k3:
-            render_kpi_card(f"貸家着工（{target_year}年）", f"{tot_kashiya:,.0f}", "戸", d_kas, k_kas, "アパート・賃貸")
+            render_kpi_card("持家（注文）", f"{tot_mochiya:,.0f}", "戸", d_moc, k_moc, "前年比")
         with k4:
-            render_kpi_card(f"分譲住宅（{target_year}年）", f"{tot_bunjou:,.0f}", "戸", d_bun, k_bun, "建売＋マンション合算")
+            render_kpi_card("貸家（アパート）", f"{tot_kashiya:,.0f}", "戸", d_kas, k_kas, "前年比")
+        with k5:
+            render_kpi_card("分譲住宅", f"{tot_bunjou:,.0f}", "戸", d_bun, k_bun, "建売＋マンション")
 
-        render_section_header(f"自治体別ランキング比較（{target_year}年基準）", "選択した商圏内における人口規模と住宅供給ボリュームの比較")
+        render_section_header(
+            f"自治体別ランキング比較（全{len(selected_cities)}市）",
+            f"人口規模（国勢調査 {target_pop_year}年）と新設住宅着工（{target_year}年）の全体像",
+        )
         rank_col1, rank_col2 = st.columns(2)
 
         with rank_col1:
-            st.markdown(f"**人口規模（{target_pop_year}年）**")
+            st.markdown(f"**人口規模ランキング（{target_pop_year}年）**")
             if not target_pop.empty:
-                rank_pop = target_pop[["city_name", "value"]].sort_values("value", ascending=False).reset_index(drop=True)
+                rank_pop = target_pop[["city_code", "city_name", "value"]].copy()
                 rank_pop["value"] = rank_pop["value"].fillna(0).astype(int)
+                if not prior_pop.empty:
+                    pp_map = prior_pop.set_index("city_code")["value"].to_dict()
+                    rank_pop["前回比"] = rank_pop.apply(
+                        lambda r: ((r["value"] - pp_map[r["city_code"]]) / pp_map[r["city_code"]] * 100)
+                        if r["city_code"] in pp_map and pp_map[r["city_code"]] > 0 else None,
+                        axis=1,
+                    )
+                else:
+                    rank_pop["前回比"] = None
+                rank_pop = rank_pop.sort_values("value", ascending=False).reset_index(drop=True)
                 total_p = rank_pop["value"].sum()
                 rank_pop["構成比"] = (rank_pop["value"] / total_p * 100) if total_p > 0 else 0.0
                 rank_pop.insert(0, "順位", rank_pop.index + 1)
-                rank_pop = rank_pop.rename(columns={"city_name": "自治体", "value": "人口（人）"})
+                rank_pop_disp = rank_pop[["順位", "city_name", "value", "前回比", "構成比"]].rename(
+                    columns={"city_name": "自治体", "value": "人口（人）"}
+                )
                 st.dataframe(
-                    rank_pop,
+                    rank_pop_disp,
                     hide_index=True,
                     use_container_width=True,
+                    height=table_height_for_rows(len(rank_pop_disp)),
                     column_config={
                         "順位": st.column_config.NumberColumn(width="small", format="%d位"),
                         "人口（人）": st.column_config.ProgressColumn(
                             "人口（人）",
                             format="%,d",
                             min_value=0,
-                            max_value=int(rank_pop["人口（人）"].max() or 1),
+                            max_value=int(rank_pop_disp["人口（人）"].max() or 1),
+                        ),
+                        "前回比": st.column_config.NumberColumn(
+                            f"{prior_pop_year}年比" if prior_pop_year else "前回比",
+                            format="%+.1f%%",
                         ),
                         "構成比": st.column_config.NumberColumn(format="%.1f%%"),
                     },
                 )
+            else:
+                st.info("該当する人口データがありません。")
 
         starts_sub = target_starts[target_starts["indicator_code"] == "H1800"].copy()
+        prior_starts_sub = prior_starts[prior_starts["indicator_code"] == "H1800"].copy()
         with rank_col2:
-            st.markdown(f"**新設住宅着工戸数（{target_year}年）**")
+            st.markdown(f"**新設住宅着工戸数ランキング（{target_year}年）**")
             if not starts_sub.empty:
-                rank_starts = starts_sub[["city_name", "value"]].sort_values("value", ascending=False).reset_index(drop=True)
+                rank_starts = starts_sub[["city_code", "city_name", "value"]].copy()
                 rank_starts["value"] = rank_starts["value"].fillna(0).astype(int)
+                if not prior_starts_sub.empty:
+                    ps_map = prior_starts_sub.set_index("city_code")["value"].to_dict()
+                    rank_starts["前年比"] = rank_starts.apply(
+                        lambda r: ((r["value"] - ps_map[r["city_code"]]) / ps_map[r["city_code"]] * 100)
+                        if r["city_code"] in ps_map and ps_map[r["city_code"]] > 0 else None,
+                        axis=1,
+                    )
+                else:
+                    rank_starts["前年比"] = None
+                rank_starts = rank_starts.sort_values("value", ascending=False).reset_index(drop=True)
                 total_s = rank_starts["value"].sum()
                 rank_starts["構成比"] = (rank_starts["value"] / total_s * 100) if total_s > 0 else 0.0
                 rank_starts.insert(0, "順位", rank_starts.index + 1)
-                rank_starts = rank_starts.rename(columns={"city_name": "自治体", "value": "着工戸数"})
+                rank_starts_disp = rank_starts[["順位", "city_name", "value", "前年比", "構成比"]].rename(
+                    columns={"city_name": "自治体", "value": "着工戸数"}
+                )
                 st.dataframe(
-                    rank_starts,
+                    rank_starts_disp,
                     hide_index=True,
                     use_container_width=True,
+                    height=table_height_for_rows(len(rank_starts_disp)),
                     column_config={
                         "順位": st.column_config.NumberColumn(width="small", format="%d位"),
                         "着工戸数": st.column_config.ProgressColumn(
                             "着工戸数（戸）",
                             format="%,d",
                             min_value=0,
-                            max_value=int(rank_starts["着工戸数"].max() or 1),
+                            max_value=int(rank_starts_disp["着工戸数"].max() or 1),
                         ),
+                        "前年比": st.column_config.NumberColumn("前年比", format="%+.1f%%"),
                         "構成比": st.column_config.NumberColumn(format="%.1f%%"),
                     },
                 )
 
-        if not starts_sub.empty:
-            render_section_header(f"着工新設住宅の商圏シェア（{target_year}年）")
+        # 商圏シェア横棒グラフ（指標切替可）
+        render_section_header("市町村別 ボリューム・シェア比較（横棒グラフ）")
+        share_metric = st.radio(
+            "表示する指標",
+            [
+                f"着工戸数 合計（{target_year}年）",
+                f"持家・注文住宅（{target_year}年）",
+                f"貸家・アパート（{target_year}年）",
+                f"分譲住宅（{target_year}年）",
+                f"総人口（{target_pop_year}年）",
+            ],
+            horizontal=True,
+            key="summary_share_metric",
+        )
+        if share_metric.startswith("総人口"):
+            share_df = target_pop[["city_name", "value"]].copy()
+            share_unit = "人"
+        else:
+            code_lookup = {
+                f"着工戸数 合計（{target_year}年）": "H1800",
+                f"持家・注文住宅（{target_year}年）": "H1801",
+                f"貸家・アパート（{target_year}年）": "H1802",
+                f"分譲住宅（{target_year}年）": "H1803",
+            }
+            share_df = target_starts[target_starts["indicator_code"] == code_lookup[share_metric]][["city_name", "value"]].copy()
+            share_unit = "戸"
+
+        if not share_df.empty:
+            share_df["value"] = share_df["value"].fillna(0)
+            share_df = share_df.sort_values("value", ascending=True)
+            denom = share_df["value"].sum()
             fig_share = px.bar(
-                starts_sub.sort_values("value", ascending=True),
+                share_df,
                 x="value", y="city_name",
                 orientation="h",
                 color="city_name",
                 color_discrete_map=CITY_COLORS,
-                text=starts_sub.sort_values("value", ascending=True)["value"].apply(
-                    lambda v: f"{v:,.0f}戸 ({v / tot_starts * 100:.1f}%)" if tot_starts > 0 else f"{v:,.0f}戸"
+                text=share_df["value"].apply(
+                    lambda v: f"{v:,.0f}{share_unit} ({v / denom * 100:.1f}%)" if denom > 0 else f"{v:,.0f}{share_unit}"
                 ),
             )
             fig_share.update_traces(
                 textposition="outside",
-                hovertemplate="%{y}：%{x:,.0f} 戸<extra></extra>",
+                hovertemplate=f"%{{y}}：%{{x:,.0f}} {share_unit}<extra></extra>",
                 cliponaxis=False,
             )
             apply_chart_style(
                 fig_share,
                 y_title="",
-                height=max(260, len(starts_sub) * 34 + 60),
+                height=max(280, len(share_df) * 34 + 64),
                 show_legend=False,
                 hovermode="y",
             )
-            fig_share.update_xaxes(title="着工戸数（戸）", tickformat=",", showgrid=True, gridcolor="#E2E8F0")
+            fig_share.update_xaxes(title=f"数量（{share_unit}）", tickformat=",", showgrid=True, gridcolor="#E2E8F0")
             fig_share.update_yaxes(showgrid=False)
             st.plotly_chart(fig_share, use_container_width=True)
     else:
@@ -1322,113 +1425,296 @@ with tab2:
     if not df_pop.empty:
         y_min, y_max = year_range_pop
 
-        render_section_header("1. 世帯数・世帯構成（単身 vs ファミリー）", "国勢調査ベースの世帯タイプ内訳。賃貸・分譲・注文の需要構造を把握")
-        show_guide(
-            "単独世帯（一人暮らし）と核家族世帯（ファミリー）",
-            "国勢調査による世帯構造の内訳。単独世帯＝1人暮らし、核家族世帯＝夫婦のみ・夫婦と子・ひとり親と子、その他親族世帯＝二・三世代同居など。",
-            "単身世帯が急増している市はワンルーム・1LDKのアパート需要が高く、核家族世帯が多い市は注文・建売住宅の主戦場です。",
-            "木造賃貸アパート提案時は「単身比率」、分譲・注文強化時は「核家族世帯数」の伸び率が高い自治体を優先します。",
+        # 1. 自治体間の人口・世帯 横並び比較（基準年・比較年を選択可能）
+        render_section_header(
+            "1. 自治体別の人口・世帯 横並び比較",
+            "選択した全市の規模・人口増減率・単身/核家族比率・持ち家/民営借家比率を一画面で比較",
         )
-
-        detail_city_hh = st.selectbox("内訳を表示する自治体", selected_cities, key="detail_city_hh")
-        detail_code_hh = CITY_NAMES.get(detail_city_hh, "")
-
-        if detail_code_hh:
-            hh_codes = {
-                "A810105": "単独世帯（一人暮らし）",
-                "A810102": "核家族世帯（ファミリー）",
-                "A810103": "その他親族世帯（二・三世代）",
-            }
-            df_hh = filter_df_multi(df_pop, [detail_code_hh], list(hh_codes.keys()), 1980, 2025)
-            if not df_hh.empty:
-                df_hh["hh_type"] = df_hh["indicator_code"].map(hh_codes)
-                fig_hh = px.bar(
-                    df_hh.sort_values("year"),
-                    x="year", y="value", color="hh_type",
-                    barmode="stack",
-                    color_discrete_map={
-                        "単独世帯（一人暮らし）": "#D97706",
-                        "核家族世帯（ファミリー）": "#1E3A5F",
-                        "その他親族世帯（二・三世代）": "#64748B",
-                    },
+        pop_years_avail = get_indicator_years(df_pop, "A1101")
+        if pop_years_avail:
+            pc1, pc2, pc3 = st.columns([1.2, 1.2, 3.0])
+            with pc1:
+                pop_base_year = st.selectbox("基準年（国勢調査）", pop_years_avail, index=0, key="pop_cmp_base_year")
+            with pc2:
+                older_years = [y for y in pop_years_avail if y < pop_base_year]
+                pop_comp_year = st.selectbox(
+                    "比較年（増減率計算）",
+                    older_years if older_years else [pop_base_year],
+                    index=0,
+                    key="pop_cmp_prev_year",
                 )
-                fig_hh.update_traces(hovertemplate="%{fullData.name}：%{y:,.0f} 世帯<extra></extra>")
-                apply_chart_style(fig_hh, title=f"{detail_city_hh}：世帯構成の推移", y_title="世帯数", height=360, barmode="stack")
-                fig_hh.update_xaxes(type="category")
-                st.plotly_chart(fig_hh, use_container_width=True)
-
-                pivot_hh = df_hh.pivot_table(
-                    values="value", index="year", columns="hh_type", aggfunc="first"
-                ).sort_index(ascending=False)
-                st.dataframe(pivot_hh.style.format("{:,.0f}"), use_container_width=True)
-
-        render_section_header("2. 住宅の所有関係（持ち家 vs 借家世帯）", "リフォーム見込み（持ち家）と新築一次取得見込み（民営借家）の比率")
-        detail_city_tenure = st.selectbox("所有関係を表示する自治体", selected_cities, key="detail_city_tenure")
-        detail_code_tenure = CITY_NAMES.get(detail_city_tenure, "")
-
-        if detail_code_tenure and not df_housing.empty:
-            tenure_codes = {
-                "H1310": "持ち家世帯",
-                "H1322": "民営借家（アパート等）",
-                "H1321": "公営・UR借家",
-            }
-            df_tenure = filter_df_multi(df_housing, [detail_code_tenure], list(tenure_codes.keys()), 1980, 2025)
-            if not df_tenure.empty:
-                df_tenure["tenure_type"] = df_tenure["indicator_code"].map(tenure_codes)
-                fig_tenure = px.bar(
-                    df_tenure.sort_values("year"),
-                    x="year", y="value", color="tenure_type",
-                    barmode="stack",
-                    color_discrete_map={
-                        "持ち家世帯": "#1E3A5F",
-                        "民営借家（アパート等）": "#0D9488",
-                        "公営・UR借家": "#94A3B8",
-                    },
+            with pc3:
+                pop_cmp_metric = st.radio(
+                    "横棒グラフの指標",
+                    ["総人口", "人口増減率（%）", "一般世帯数", "単身世帯比率（%）", "核家族比率（%）", "民営借家比率（2023年）"],
+                    horizontal=True,
+                    key="pop_cmp_metric",
                 )
-                fig_tenure.update_traces(hovertemplate="%{fullData.name}：%{y:,.0f} 世帯<extra></extra>")
-                apply_chart_style(fig_tenure, title=f"{detail_city_tenure}：現住居の所有関係別世帯数", y_title="世帯数", height=360, barmode="stack")
-                fig_tenure.update_xaxes(type="category")
-                st.plotly_chart(fig_tenure, use_container_width=True)
 
-                pivot_tenure = df_tenure.pivot_table(
-                    values="value", index="year", columns="tenure_type", aggfunc="first"
-                ).sort_index(ascending=False)
-                st.dataframe(pivot_tenure.style.format("{:,.0f}"), use_container_width=True)
+            def get_ind_map(df_src, ind_code, yr):
+                if df_src.empty:
+                    return {}
+                s = df_src[
+                    (df_src["city_code"].isin(selected_codes))
+                    & (df_src["indicator_code"] == ind_code)
+                    & (df_src["year"].astype(int) == yr)
+                ]
+                return s.set_index("city_code")["value"].to_dict()
 
-        render_section_header("3. 総人口の推移（自治体比較）")
-        df_total_pop = filter_df(df_pop, selected_codes, "A1101", y_min, y_max)
-        if not df_total_pop.empty:
+            tenure_years = get_indicator_years(df_housing, "H1310")
+            tenure_latest = tenure_years[0] if tenure_years else 2023
+
+            m_pop = get_ind_map(df_pop, "A1101", pop_base_year)
+            m_pop_prev = get_ind_map(df_pop, "A1101", pop_comp_year)
+            m_hh = get_ind_map(df_pop, "A710101", pop_base_year)
+            m_single = get_ind_map(df_pop, "A810105", pop_base_year)
+            m_nuclear = get_ind_map(df_pop, "A810102", pop_base_year)
+            m_own = get_ind_map(df_housing, "H1310", tenure_latest)
+            m_rent_priv = get_ind_map(df_housing, "H1322", tenure_latest)
+            m_rent_pub = get_ind_map(df_housing, "H1321", tenure_latest)
+
+            cmp_rows = []
+            for code in selected_codes:
+                cname = CITIES[code]["name"]
+                p_cur = m_pop.get(code, 0) or 0
+                p_old = m_pop_prev.get(code, 0) or 0
+                p_diff = p_cur - p_old if p_old > 0 else None
+                p_pct = (p_diff / p_old * 100) if (p_diff is not None and p_old > 0) else None
+                hh_tot = m_hh.get(code, 0) or 0
+                single_v = m_single.get(code, 0) or 0
+                nuc_v = m_nuclear.get(code, 0) or 0
+                single_pct = (single_v / hh_tot * 100) if hh_tot > 0 else None
+                nuc_pct = (nuc_v / hh_tot * 100) if hh_tot > 0 else None
+
+                own_v = m_own.get(code, 0) or 0
+                rp_v = m_rent_priv.get(code, 0) or 0
+                rpub_v = m_rent_pub.get(code, 0) or 0
+                t_tot = own_v + rp_v + rpub_v
+                own_pct = (own_v / t_tot * 100) if t_tot > 0 else None
+                priv_pct = (rp_v / t_tot * 100) if t_tot > 0 else None
+
+                cmp_rows.append({
+                    "自治体": cname,
+                    "総人口": int(p_cur),
+                    "人口増減": int(p_diff) if p_diff is not None else 0,
+                    "人口増減率": p_pct,
+                    "一般世帯数": int(hh_tot),
+                    "単身世帯比率": single_pct,
+                    "核家族比率": nuc_pct,
+                    "持ち家率": own_pct,
+                    "民営借家比率": priv_pct,
+                })
+
+            df_pop_cmp = pd.DataFrame(cmp_rows)
+            col_map = {
+                "総人口": ("総人口", "人", "%,.0f"),
+                "人口増減率（%）": ("人口増減率", "%", "+.1f"),
+                "一般世帯数": ("一般世帯数", "世帯", "%,.0f"),
+                "単身世帯比率（%）": ("単身世帯比率", "%", ".1f"),
+                "核家族比率（%）": ("核家族比率", "%", ".1f"),
+                "民営借家比率（2023年）": ("民営借家比率", "%", ".1f"),
+            }
+            m_col, m_unit, m_fmt = col_map[pop_cmp_metric]
+            bar_df = df_pop_cmp.dropna(subset=[m_col]).sort_values(m_col, ascending=True)
+            if not bar_df.empty:
+                fig_pcmp = px.bar(
+                    bar_df,
+                    x=m_col, y="自治体",
+                    orientation="h",
+                    color="自治体",
+                    color_discrete_map=CITY_COLORS,
+                    text=bar_df[m_col].apply(
+                        lambda v: f"{v:+,.1f}{m_unit}" if m_fmt.startswith("+") else (f"{v:,.1f}{m_unit}" if m_unit == "%" else f"{v:,.0f}{m_unit}")
+                    ),
+                )
+                fig_pcmp.update_traces(
+                    textposition="outside",
+                    hovertemplate=f"%{{y}}：%{{x:{',' if m_unit != '%' else '.1f'}}} {m_unit}<extra></extra>",
+                    cliponaxis=False,
+                )
+                apply_chart_style(
+                    fig_pcmp,
+                    title=f"自治体比較：{pop_cmp_metric}（{pop_base_year}年基準／増減率は{pop_comp_year}年比）",
+                    y_title="",
+                    height=max(290, len(bar_df) * 34 + 70),
+                    show_legend=False,
+                    hovermode="y",
+                )
+                if m_col == "人口増減率":
+                    fig_pcmp.add_vline(x=0, line_color="#475569", line_width=1)
+                fig_pcmp.update_xaxes(title=f"{pop_cmp_metric}", showgrid=True, gridcolor="#E2E8F0")
+                fig_pcmp.update_yaxes(showgrid=False)
+                st.plotly_chart(fig_pcmp, use_container_width=True)
+
+            df_pop_cmp_disp = df_pop_cmp.sort_values("総人口", ascending=False).reset_index(drop=True)
+            df_pop_cmp_disp.insert(0, "順位", df_pop_cmp_disp.index + 1)
+            st.dataframe(
+                df_pop_cmp_disp,
+                hide_index=True,
+                use_container_width=True,
+                height=table_height_for_rows(len(df_pop_cmp_disp)),
+                column_config={
+                    "順位": st.column_config.NumberColumn(width="small", format="%d位"),
+                    "総人口": st.column_config.ProgressColumn(
+                        f"総人口（{pop_base_year}年）",
+                        format="%,d 人",
+                        min_value=0,
+                        max_value=int(df_pop_cmp_disp["総人口"].max() or 1),
+                    ),
+                    "人口増減": st.column_config.NumberColumn(f"増減（{pop_comp_year}年比）", format="%+,d 人"),
+                    "人口増減率": st.column_config.NumberColumn("増減率", format="%+.1f%%"),
+                    "一般世帯数": st.column_config.NumberColumn(f"世帯数（{pop_base_year}年）", format="%,d"),
+                    "単身世帯比率": st.column_config.NumberColumn("単身比", format="%.1f%%"),
+                    "核家族比率": st.column_config.NumberColumn("核家族比", format="%.1f%%"),
+                    "持ち家率": st.column_config.NumberColumn(f"持ち家率({tenure_latest})", format="%.1f%%"),
+                    "民営借家比率": st.column_config.NumberColumn(f"民営借家({tenure_latest})", format="%.1f%%"),
+                },
+            )
+            st.download_button(
+                "人口・世帯 自治体比較表をCSVダウンロード",
+                data=df_pop_cmp_disp.to_csv(index=False, encoding="utf-8-sig"),
+                file_name=f"population_comparison_{pop_base_year}.csv",
+                mime="text/csv",
+            )
+
+        # 2. 長期トレンド比較（人口・世帯・出生・死亡・自然増減）
+        render_section_header("2. 長期トレンド比較（人口・世帯・出生／死亡）", "成長エリアか縮小エリアか、時系列の傾きを比較")
+        tr_c1, tr_c2 = st.columns([2.2, 2.0])
+        with tr_c1:
+            trend_metric = st.selectbox(
+                "推移を見る指標",
+                ["総人口（A1101）", "一般世帯数（A710101）", "出生数（A4101）", "死亡数（A4200）", "自然増減（出生−死亡）"],
+                index=0,
+                key="pop_trend_metric",
+            )
+        with tr_c2:
             pop_chart_mode = st.radio(
                 "グラフ形式",
                 ["折れ線（比較）", "積上棒（合計・構成）", "並列棒"],
                 horizontal=True,
                 key="pop_total_chart_mode",
             )
-            fig_pop = make_multi_city_figure(df_total_pop, pop_chart_mode, "総人口の推移", unit_suffix="人", height=370)
-            st.plotly_chart(fig_pop, use_container_width=True)
 
-        render_section_header("4. 年齢3区分別人口（最新国勢調査）")
-        age_codes = {"A1301": "15歳未満（年少）", "A1302": "15-64歳（生産年齢）", "A1303": "65歳以上（老年）"}
-        df_age = filter_df_multi(df_pop, selected_codes, list(age_codes.keys()), y_min, y_max)
-        if not df_age.empty:
-            df_age["year_int"] = df_age["year"].astype(int)
-            latest_age_year = df_age["year_int"].max()
-            df_age_latest = df_age[df_age["year_int"] == latest_age_year].copy()
-            df_age_latest["age_group"] = df_age_latest["indicator_code"].map(age_codes)
-
-            fig_age = px.bar(
-                df_age_latest.sort_values("city_name"),
-                x="city_name", y="value", color="age_group",
-                barmode="stack",
-                color_discrete_map={
-                    "15歳未満（年少）": "#0D9488",
-                    "15-64歳（生産年齢）": "#1E3A5F",
-                    "65歳以上（老年）": "#94A3B8",
-                },
+        if trend_metric == "自然増減（出生−死亡）":
+            df_b = filter_df(df_pop, selected_codes, "A4101", y_min, y_max)
+            df_d = filter_df(df_pop, selected_codes, "A4200", y_min, y_max)
+            df_nat = pd.merge(
+                df_b[["city_code", "city_name", "year", "value"]].rename(columns={"value": "birth"}),
+                df_d[["city_code", "city_name", "year", "value"]].rename(columns={"value": "death"}),
+                on=["city_code", "city_name", "year"],
+                how="inner",
             )
-            fig_age.update_traces(hovertemplate="%{fullData.name}：%{y:,.0f} 人<extra></extra>")
-            apply_chart_style(fig_age, title=f"年齢構成別人口（{latest_age_year}年）", y_title="人口（人）", height=360, barmode="stack")
-            st.plotly_chart(fig_age, use_container_width=True)
+            df_nat["value"] = df_nat["birth"] - df_nat["death"]
+            if not df_nat.empty:
+                fig_nat = make_multi_city_figure(df_nat, pop_chart_mode, "自然増減（出生数 − 死亡数）の推移", unit_suffix="人", height=370)
+                fig_nat.add_hline(y=0, line_dash="dash", line_color="#64748B", line_width=1)
+                st.plotly_chart(fig_nat, use_container_width=True)
+                piv_nat = make_pivot_table(df_nat)
+                st.dataframe(piv_nat.style.format("{:+,.0f}"), use_container_width=True)
+                download_button(piv_nat, "natural_change.csv")
+        else:
+            ind_lookup = {
+                "総人口（A1101）": ("A1101", "人"),
+                "一般世帯数（A710101）": ("A710101", "世帯"),
+                "出生数（A4101）": ("A4101", "人"),
+                "死亡数（A4200）": ("A4200", "人"),
+            }
+            ind_c, ind_u = ind_lookup[trend_metric]
+            df_tr = filter_df(df_pop, selected_codes, ind_c, y_min, y_max)
+            if not df_tr.empty:
+                st.plotly_chart(make_multi_city_figure(df_tr, pop_chart_mode, f"{trend_metric}の推移", unit_suffix=ind_u, height=370), use_container_width=True)
+                piv_tr = make_pivot_table(df_tr)
+                st.dataframe(piv_tr.style.format("{:,.0f}"), use_container_width=True)
+                download_button(piv_tr, f"trend_{ind_c}.csv")
+
+        # 3. 年齢3区分別人口（最新国勢調査）
+        render_section_header("3. 年齢3区分別人口（市町村比較）")
+        age_codes = {"A1301": "15歳未満（年少）", "A1302": "15-64歳（生産年齢）", "A1303": "65歳以上（老年）"}
+        age_years = get_indicator_years(df_pop, "A1301")
+        if age_years:
+            latest_age_year = age_years[0]
+            df_age_latest = df_pop[
+                (df_pop["city_code"].isin(selected_codes))
+                & (df_pop["indicator_code"].isin(list(age_codes.keys())))
+                & (df_pop["year"].astype(int) == latest_age_year)
+            ].copy()
+            if not df_age_latest.empty:
+                df_age_latest["age_group"] = df_age_latest["indicator_code"].map(age_codes)
+                fig_age = px.bar(
+                    df_age_latest.sort_values("city_name"),
+                    x="city_name", y="value", color="age_group",
+                    barmode="stack",
+                    color_discrete_map={
+                        "15歳未満（年少）": "#0D9488",
+                        "15-64歳（生産年齢）": "#1E3A5F",
+                        "65歳以上（老年）": "#94A3B8",
+                    },
+                )
+                fig_age.update_traces(hovertemplate="%{fullData.name}：%{y:,.0f} 人<extra></extra>")
+                apply_chart_style(fig_age, title=f"年齢構成別人口（{latest_age_year}年）", y_title="人口（人）", height=350, barmode="stack")
+                st.plotly_chart(fig_age, use_container_width=True)
+
+        # 4. 選択市の深掘り（世帯構成・現住居の所有関係）
+        render_section_header("4. 個別自治体の深掘り（世帯構成・所有関係の推移）")
+        show_guide(
+            "単独世帯（一人暮らし）と核家族世帯（ファミリー）",
+            "国勢調査による世帯構造の内訳。単独世帯＝1人暮らし、核家族世帯＝夫婦のみ・夫婦と子・ひとり親と子、その他親族世帯＝二・三世代同居など。",
+            "単身世帯が急増している市はワンルーム・1LDKのアパート需要が高く、核家族世帯が多い市は注文・建売住宅の主戦場です。",
+            "木造賃貸アパート提案時は「単身比率」、分譲・注文強化時は「核家族世帯数」の伸び率が高い自治体を優先します。",
+        )
+        dc1, dc2 = st.columns(2)
+        with dc1:
+            detail_city_hh = st.selectbox("世帯構成を表示する自治体", selected_cities, key="detail_city_hh")
+            detail_code_hh = CITY_NAMES.get(detail_city_hh, "")
+            if detail_code_hh:
+                hh_codes = {
+                    "A810105": "単独世帯（一人暮らし）",
+                    "A810102": "核家族世帯（ファミリー）",
+                    "A810103": "その他親族世帯（二・三世代）",
+                }
+                df_hh = filter_df_multi(df_pop, [detail_code_hh], list(hh_codes.keys()), 1980, 2025)
+                if not df_hh.empty:
+                    df_hh["hh_type"] = df_hh["indicator_code"].map(hh_codes)
+                    fig_hh = px.bar(
+                        df_hh.sort_values("year"),
+                        x="year", y="value", color="hh_type",
+                        barmode="stack",
+                        color_discrete_map={
+                            "単独世帯（一人暮らし）": "#D97706",
+                            "核家族世帯（ファミリー）": "#1E3A5F",
+                            "その他親族世帯（二・三世代）": "#64748B",
+                        },
+                    )
+                    fig_hh.update_traces(hovertemplate="%{fullData.name}：%{y:,.0f} 世帯<extra></extra>")
+                    apply_chart_style(fig_hh, title=f"{detail_city_hh}：世帯構成の推移", y_title="世帯数", height=340, barmode="stack")
+                    fig_hh.update_xaxes(type="category")
+                    st.plotly_chart(fig_hh, use_container_width=True)
+        with dc2:
+            detail_city_tenure = st.selectbox("所有関係を表示する自治体", selected_cities, key="detail_city_tenure")
+            detail_code_tenure = CITY_NAMES.get(detail_city_tenure, "")
+            if detail_code_tenure and not df_housing.empty:
+                tenure_codes = {
+                    "H1310": "持ち家世帯",
+                    "H1322": "民営借家（アパート等）",
+                    "H1321": "公営・UR借家",
+                }
+                df_tenure = filter_df_multi(df_housing, [detail_code_tenure], list(tenure_codes.keys()), 1980, 2025)
+                if not df_tenure.empty:
+                    df_tenure["tenure_type"] = df_tenure["indicator_code"].map(tenure_codes)
+                    fig_tenure = px.bar(
+                        df_tenure.sort_values("year"),
+                        x="year", y="value", color="tenure_type",
+                        barmode="stack",
+                        color_discrete_map={
+                            "持ち家世帯": "#1E3A5F",
+                            "民営借家（アパート等）": "#0D9488",
+                            "公営・UR借家": "#94A3B8",
+                        },
+                    )
+                    fig_tenure.update_traces(hovertemplate="%{fullData.name}：%{y:,.0f} 世帯<extra></extra>")
+                    apply_chart_style(fig_tenure, title=f"{detail_city_tenure}：現住居の所有関係別世帯数", y_title="世帯数", height=340, barmode="stack")
+                    fig_tenure.update_xaxes(type="category")
+                    st.plotly_chart(fig_tenure, use_container_width=True)
     else:
         st.markdown(
             '<div class="notice-bar">人口データが読み込まれていません。左サイドバーの「最新データを再読込」または「e-Stat APIから今すぐ更新」をお試しください。</div>',
@@ -1465,7 +1751,12 @@ with tab3:
                 key="flow_display_mode",
             )
         with c4:
-            top_n = st.slider("表示件数", min_value=3, max_value=10, value=5, key="map_top_n")
+            top_n = st.slider(
+                "地図上の線の数（上位N件）",
+                min_value=3, max_value=10, value=5,
+                key="map_top_n",
+                help="地図が線で混み合わないよう、移動人数が多い上位N自治体だけ地図上に線を描画します。下のグラフ・一覧表は全順位を確認できます。",
+            )
 
         city_od_raw = df_od[df_od["city_name"] == selected_map_city].copy()
 
@@ -1536,10 +1827,11 @@ with tab3:
         st.markdown(
             f"""
             <div class="legend-row">
+                <span><b>地図表示中：上位 {top_n} 自治体</b></span>
                 <span><span class="legend-dot" style="background:#0F172A;"></span>中心：{selected_map_city}</span>
                 <span><span class="legend-dot" style="background:#2563EB;"></span>転入元（流入）</span>
                 <span><span class="legend-dot" style="background:#D97706;"></span>転出先（流出）</span>
-                <span style="color:#64748B;">線の太さ・円の大きさは移動人数に比例</span>
+                <span style="color:#64748B;">地図上のみ上位{top_n}件を描画（下のグラフ・表はTOP10〜15を表示）</span>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1789,8 +2081,165 @@ with tab3:
 with tab4:
     if not df_housing.empty:
         y_min, y_max = year_range_housing
+        hs_years = get_indicator_years(df_housing, "H1800")
 
-        render_section_header("1. 新設住宅着工 総戸数の推移", "複数市を選択したときは「折れ線」または「積上棒」がトレンド・市場規模ともに見やすくなります")
+        # 1. 指定年度の市町村比較（棒グラフ）
+        render_section_header(
+            "1. 指定年度の市町村比較（棒グラフ）",
+            "年度と住宅種別を選ぶと、選択した全市を戸数の多い順に棒グラフと比較表で一括比較できます",
+        )
+        yc1, yc2 = st.columns([1.2, 3.2])
+        with yc1:
+            cmp_year = st.selectbox("比較する年度", hs_years, index=0, key="starts_cmp_single_year")
+        with yc2:
+            cmp_kind = st.radio(
+                "比較する住宅種別",
+                ["合計（H1800）", "持家・注文（H1801）", "貸家・アパート（H1802）", "分譲住宅（H1803）", "3区分内訳（積上横棒）"],
+                horizontal=True,
+                key="starts_cmp_single_kind",
+            )
+
+        yr_curr = df_housing[
+            (df_housing["city_code"].isin(selected_codes))
+            & (df_housing["year"].astype(int) == cmp_year)
+        ].copy()
+        yr_prev = df_housing[
+            (df_housing["city_code"].isin(selected_codes))
+            & (df_housing["year"].astype(int) == cmp_year - 1)
+        ].copy()
+
+        # 単年・全指標の横並び比較テーブル作成
+        hs_rows = []
+        for code in selected_codes:
+            cname = CITIES[code]["name"]
+            c_sub = yr_curr[yr_curr["city_code"] == code].set_index("indicator_code")["value"].to_dict()
+            p_sub = yr_prev[yr_prev["city_code"] == code].set_index("indicator_code")["value"].to_dict()
+            tot_c = int(c_sub.get("H1800", 0) or 0)
+            tot_p = int(p_sub.get("H1800", 0) or 0)
+            moc_c = int(c_sub.get("H1801", 0) or 0)
+            kas_c = int(c_sub.get("H1802", 0) or 0)
+            bun_c = int(c_sub.get("H1803", 0) or 0)
+            yoy_pct = ((tot_c - tot_p) / tot_p * 100) if tot_p > 0 else None
+            kas_ratio = (kas_c / tot_c * 100) if tot_c > 0 else 0.0
+            hs_rows.append({
+                "自治体": cname,
+                "合計": tot_c,
+                "持家（注文）": moc_c,
+                "貸家（アパート）": kas_c,
+                "分譲住宅": bun_c,
+                "前年比": yoy_pct,
+                "貸家比率": kas_ratio,
+            })
+
+        df_hs_yr = pd.DataFrame(hs_rows)
+        if not df_hs_yr.empty:
+            tot_all = df_hs_yr["合計"].sum()
+            df_hs_yr["構成比"] = (df_hs_yr["合計"] / tot_all * 100) if tot_all > 0 else 0.0
+
+            if cmp_kind == "3区分内訳（積上横棒）":
+                order_cities = df_hs_yr.sort_values("合計", ascending=True)["自治体"].tolist()
+                melt_df = df_hs_yr.melt(
+                    id_vars=["自治体"],
+                    value_vars=["持家（注文）", "貸家（アパート）", "分譲住宅"],
+                    var_name="利用関係",
+                    value_name="戸数",
+                )
+                melt_df["自治体"] = pd.Categorical(melt_df["自治体"], categories=order_cities, ordered=True)
+                fig_yr = px.bar(
+                    melt_df.sort_values("自治体"),
+                    x="戸数", y="自治体", color="利用関係",
+                    orientation="h",
+                    barmode="stack",
+                    color_discrete_map={
+                        "持家（注文）": "#1E3A5F",
+                        "貸家（アパート）": "#0D9488",
+                        "分譲住宅": "#D97706",
+                    },
+                )
+                fig_yr.update_traces(
+                    marker_line_width=0.5, marker_line_color="#FFFFFF",
+                    hovertemplate="%{fullData.name}：%{x:,.0f} 戸<extra></extra>",
+                )
+                apply_chart_style(
+                    fig_yr,
+                    title=f"{cmp_year}年：市町村別 新設住宅着工戸数（利用関係別内訳）",
+                    y_title="",
+                    height=max(300, len(order_cities) * 34 + 84),
+                    barmode="stack",
+                    hovermode="y unified",
+                )
+                fig_yr.update_xaxes(title="着工戸数（戸）", tickformat=",", showgrid=True, gridcolor="#E2E8F0")
+                fig_yr.update_yaxes(showgrid=False)
+                st.plotly_chart(fig_yr, use_container_width=True)
+            else:
+                kind_col_map = {
+                    "合計（H1800）": "合計",
+                    "持家・注文（H1801）": "持家（注文）",
+                    "貸家・アパート（H1802）": "貸家（アパート）",
+                    "分譲住宅（H1803）": "分譲住宅",
+                }
+                kc = kind_col_map[cmp_kind]
+                sdf = df_hs_yr.sort_values(kc, ascending=True)
+                k_sum = sdf[kc].sum()
+                fig_yr = px.bar(
+                    sdf,
+                    x=kc, y="自治体",
+                    orientation="h",
+                    color="自治体",
+                    color_discrete_map=CITY_COLORS,
+                    text=sdf[kc].apply(
+                        lambda v: f"{v:,.0f}戸 ({v / k_sum * 100:.1f}%)" if k_sum > 0 else f"{v:,.0f}戸"
+                    ),
+                )
+                fig_yr.update_traces(
+                    textposition="outside",
+                    hovertemplate="%{y}：%{x:,.0f} 戸<extra></extra>",
+                    cliponaxis=False,
+                )
+                apply_chart_style(
+                    fig_yr,
+                    title=f"{cmp_year}年：市町村別 {kc} 着工戸数",
+                    y_title="",
+                    height=max(300, len(sdf) * 34 + 70),
+                    show_legend=False,
+                    hovermode="y",
+                )
+                fig_yr.update_xaxes(title="着工戸数（戸）", tickformat=",", showgrid=True, gridcolor="#E2E8F0")
+                fig_yr.update_yaxes(showgrid=False)
+                st.plotly_chart(fig_yr, use_container_width=True)
+
+            df_hs_disp = df_hs_yr.sort_values("合計", ascending=False).reset_index(drop=True)
+            df_hs_disp.insert(0, "順位", df_hs_disp.index + 1)
+            st.dataframe(
+                df_hs_disp,
+                hide_index=True,
+                use_container_width=True,
+                height=table_height_for_rows(len(df_hs_disp)),
+                column_config={
+                    "順位": st.column_config.NumberColumn(width="small", format="%d位"),
+                    "合計": st.column_config.ProgressColumn(
+                        f"合計（{cmp_year}年）",
+                        format="%,d 戸",
+                        min_value=0,
+                        max_value=int(df_hs_disp["合計"].max() or 1),
+                    ),
+                    "持家（注文）": st.column_config.NumberColumn(format="%,d"),
+                    "貸家（アパート）": st.column_config.NumberColumn(format="%,d"),
+                    "分譲住宅": st.column_config.NumberColumn(format="%,d"),
+                    "前年比": st.column_config.NumberColumn(f"{cmp_year - 1}年比", format="%+.1f%%"),
+                    "貸家比率": st.column_config.NumberColumn("貸家比率", format="%.1f%%"),
+                    "構成比": st.column_config.NumberColumn("商圏比", format="%.1f%%"),
+                },
+            )
+            st.download_button(
+                f"{cmp_year}年 市町村別着工比較表をCSVダウンロード",
+                data=df_hs_disp.to_csv(index=False, encoding="utf-8-sig"),
+                file_name=f"housing_starts_comparison_{cmp_year}.csv",
+                mime="text/csv",
+            )
+
+        # 2. 時系列トレンド比較
+        render_section_header("2. 新設住宅着工 総戸数の推移（時系列）", "複数年での伸び・景気変動を比較（左サイドバーで年範囲を調整）")
         show_guide(
             "新設住宅着工戸数（合計）",
             "国土交通省『建築着工統計調査』に基づく、その年に工事が始まった新築住宅の総数。",
@@ -1808,15 +2257,15 @@ with tab4:
                 key="starts_total_chart_mode",
             )
             if starts_chart_mode == "並列棒" and len(selected_codes) >= 4:
-                st.caption("※ 4市以上を選択中です。並列棒は細くなりやすいため、「折れ線（比較）」または「積上棒（合計・構成）」を推奨します。")
-            fig_st = make_multi_city_figure(df_starts_total, starts_chart_mode, "新設住宅着工戸数（合計）", unit_suffix="戸", height=400)
+                st.caption("※ 4市以上を選択中です。特定年度の市町村比較は上記「1. 指定年度の市町村比較」、推移比較は「折れ線」または「積上棒」が分かりやすいです。")
+            fig_st = make_multi_city_figure(df_starts_total, starts_chart_mode, "新設住宅着工戸数（合計）の推移", unit_suffix="戸", height=390)
             st.plotly_chart(fig_st, use_container_width=True)
 
             pivot_st = make_pivot_table(df_starts_total)
             st.dataframe(pivot_st.style.format("{:,.0f}"), use_container_width=True)
             download_button(pivot_st, "housing_starts_total.csv")
 
-        render_section_header("2. 利用関係別の市場構成（持家・貸家・分譲住宅）")
+        render_section_header("3. 個別自治体の利用関係別内訳（持家・貸家・分譲住宅）")
         show_guide(
             "利用関係別の分類（持家 / 貸家 / 分譲住宅）",
             "持家＝施主が自分で住む（注文住宅）、貸家＝賃貸目的（アパート等）、分譲住宅＝販売目的（建売一戸建て＋分譲マンション）。",
@@ -1883,7 +2332,7 @@ with tab4:
                 st.dataframe(pivot_type.style.format("{:,.0f}"), use_container_width=True)
                 download_button(pivot_type, f"housing_starts_{detail_city}.csv")
 
-        render_section_header("3. 領域別（貸家・持家・分譲）の市間比較")
+        render_section_header("4. 領域別（貸家・持家・分譲）の市間推移比較")
         cmp_mode = st.radio(
             "市間比較のグラフ形式",
             ["折れ線（比較）", "積上棒（合計・構成）", "並列棒"],
@@ -1982,7 +2431,7 @@ with tab5:
         detail_code3 = CITY_NAMES.get(detail_city3, "")
         if detail_code3:
             age_codes_map = {
-                "H1615": "〜1960年（築60年超）",
+                "H1616": "〜1970年（築55年超）",
                 "H1612": "1971〜1980年（旧耐震）",
                 "H1613": "1981〜1990年",
                 "H1619": "1991〜2000年",
