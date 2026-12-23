@@ -96,8 +96,22 @@ if not check_password():
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
 
+def get_data_cache_key():
+    """CSVファイルの更新時刻とサイズをキャッシュキーにし、データ更新時に自動で再読込する"""
+    filenames = ("population.csv", "housing.csv", "migration_od.csv", "subsidies.csv")
+    sig = []
+    for name in filenames:
+        path = os.path.join(DATA_DIR, name)
+        if os.path.exists(path):
+            st_info = os.stat(path)
+            sig.append((name, st_info.st_mtime_ns, st_info.st_size))
+        else:
+            sig.append((name, 0, 0))
+    return tuple(sig)
+
+
 @st.cache_data(ttl=3600)
-def load_data():
+def load_data(cache_key):
     pop_path = os.path.join(DATA_DIR, "population.csv")
     housing_path = os.path.join(DATA_DIR, "housing.csv")
     od_path = os.path.join(DATA_DIR, "migration_od.csv")
@@ -136,7 +150,7 @@ def load_data():
     return dfs
 
 
-data = load_data()
+data = load_data(get_data_cache_key())
 df_pop = data["population"]
 df_housing = data["housing"]
 df_od = data["migration_od"]
