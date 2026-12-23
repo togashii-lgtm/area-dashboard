@@ -16,7 +16,38 @@ import sys
 import time
 from collections import defaultdict
 
-APP_ID = os.environ.get("ESTAT_API_KEY", "c9272f14764d5d8de4a1241c77d862a180209d4b")
+APP_ID = os.environ.get("ESTAT_API_KEY", "").strip() or "c9272f14764d5d8de4a1241c77d862a180209d4b"
+
+
+def count_existing_csv_rows(path):
+    if not os.path.exists(path):
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return max(0, sum(1 for _ in f) - 1)
+    except Exception:
+        return 0
+
+
+def safe_write_csv(output_path, fieldnames, rows, min_rows=10):
+    """既存データを空・大幅欠損データで上書きしないための安全保存"""
+    existing_rows = count_existing_csv_rows(output_path)
+    if len(rows) < min_rows:
+        raise RuntimeError(
+            f"{os.path.basename(output_path)}: 取得件数が少なすぎます ({len(rows)}行 < 最低{min_rows}行)。上書きを中止しました。"
+        )
+    if existing_rows > 0 and len(rows) < existing_rows * 0.5:
+        raise RuntimeError(
+            f"{os.path.basename(output_path)}: 取得件数が既存より大幅に減少しています ({existing_rows}行 -> {len(rows)}行)。上書きを中止しました。"
+        )
+
+    tmp_path = output_path + ".tmp"
+    with open(tmp_path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(tmp_path, output_path)
+    print(f"  -> {os.path.basename(output_path)}: {len(rows)}行 安全保存完了")
 
 ssl_context = ssl.create_default_context()
 ssl_context.check_hostname = False
@@ -79,8 +110,11 @@ def fetch_all_data(stats_data_id, cd_area, cd_cat01=None, limit=100000):
         data = api_get("getStatsData", params)
         result = data.get("GET_STATS_DATA", {}).get("RESULT", {})
 
-        if result.get("STATUS") != 0:
-            break
+        status = result.get("STATUS")
+        if status != 0:
+            error_msg = result.get("ERROR_MSG", "unknown error")
+            print(f"  [APIエラー] statsDataId={stats_data_id}, STATUS={status}, MSG={error_msg}")
+            raise RuntimeError(f"e-Stat API error (STATUS={status}): {error_msg}")
 
         stat_data = data.get("GET_STATS_DATA", {}).get("STATISTICAL_DATA", {})
 
@@ -171,12 +205,8 @@ def fetch_population_extended():
 
     output_path = os.path.join(DATA_DIR, "population.csv")
     fieldnames = ["city_code", "city_name", "area_group", "year", "indicator_code", "indicator_name", "value", "unit"]
-    with open(output_path, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(sorted(rows, key=lambda r: (r["city_code"], r["indicator_code"], r["year"])))
-
-    print(f"  -> population.csv: {len(rows)}行 保存完了")
+    sorted_rows = sorted(rows, key=lambda r: (r["city_code"], r["indicator_code"], r["year"]))
+    safe_write_csv(output_path, fieldnames, sorted_rows, min_rows=100)
 
 
 def fetch_housing_extended():
@@ -260,12 +290,8 @@ def fetch_housing_extended():
 
     output_path = os.path.join(DATA_DIR, "housing.csv")
     fieldnames = ["city_code", "city_name", "area_group", "year", "indicator_code", "indicator_name", "value", "unit"]
-    with open(output_path, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(sorted(rows, key=lambda r: (r["city_code"], r["indicator_code"], r["year"])))
-
-    print(f"  -> housing.csv: {len(rows)}行 保存完了")
+    sorted_rows = sorted(rows, key=lambda r: (r["city_code"], r["indicator_code"], r["year"]))
+    safe_write_csv(output_path, fieldnames, sorted_rows, min_rows=100)
 
 
 def fetch_migration_od():
@@ -359,17 +385,24 @@ def fetch_migration_od():
 
     output_path = os.path.join(DATA_DIR, "migration_od.csv")
     fieldnames = ["city_code", "city_name", "flow_type", "partner_code", "partner_name", "persons", "year"]
-    with open(output_path, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-    print(f"  -> migration_od.csv: {len(rows)}行 保存完了")
+    safe_write_csv(output_path, fieldnames, rows, min_rows=100)
 
 
 if __name__ == "__main__":
+    if not APP_ID:
+        print("エラー: ESTAT_API_KEY が未設定です。")
+        sys.exit(1)
+
     os.makedirs(DATA_DIR, exist_ok=True)
-    fetch_population_extended()
-    fetch_housing_extended()
-    fetch_migration_od()
+    failed = False
+    for fn in (fetch_population_extended, fetch_housing_extended, fetch_migration_od):
+        try:
+            fn()
+        except Exception as e:
+            print(f"[スキップ] {fn.__name__} 失敗: {e}")
+            failed = True
+
+    if failed:
+        print("一部のデータ取得に失敗しました（既存CSVは保護されています）。")
+        sys.exit(1)
     print("全データ取得＆更新完了！")

@@ -30,7 +30,22 @@ jobs:
         env:
           ESTAT_API_KEY: ${{ secrets.ESTAT_API_KEY }}
         run: |
+          if [ -z "$ESTAT_API_KEY" ]; then
+            echo "::error::ESTAT_API_KEY secret is not configured. Aborting to protect existing CSV data."
+            exit 1
+          fi
           python scripts/fetch_data.py
+
+      - name: Validate CSV row counts
+        run: |
+          for f in data/population.csv data/housing.csv data/migration_od.csv; do
+            lines=$(wc -l < "$f")
+            echo "$f: $lines lines"
+            if [ "$lines" -lt 100 ]; then
+              echo "::error::$f has too few lines ($lines). Aborting commit."
+              exit 1
+            fi
+          done
 
       - name: Commit and push if changed
         run: |
